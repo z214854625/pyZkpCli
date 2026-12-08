@@ -5,6 +5,7 @@ import mimetypes
 import socket
 import sys
 import webbrowser
+from io import BytesIO
 from threading import Thread
 
 from flask import Flask, Response, jsonify, render_template, request
@@ -23,6 +24,7 @@ from zk_service import (
     export_tree_events,
     import_batches,
     import_manifest,
+    import_zip,
     node_data,
     node_name_key,
     node_version,
@@ -70,8 +72,12 @@ def check_origin():
         origin = request.headers.get("Origin")
         if origin is not None and origin != request.host_url.rstrip("/"):
             raise ApiError("origin_denied", 403)
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.mimetype != "application/json":
-            raise ApiError("json_required", 415)
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            if request.endpoint == "upload_zip":
+                if request.mimetype != "application/zip":
+                    raise ApiError("import_invalid_zip", 415)
+            elif request.mimetype != "application/json":
+                raise ApiError("json_required", 415)
 
 
 @app.after_request
@@ -111,6 +117,8 @@ def commit_transaction(connection, transaction, paths, root, **progress):
         code, status = zookeeper_error_response(exc, write=True)
         raise ApiError(code, status, path=root, **progress) from exc
 
+    if len(results) != len(paths):
+        raise ApiError("write_unconfirmed", 502, path=root, **progress)
     errors = [(path, result) for path, result in zip(paths, results) if isinstance(result, Exception)]
     if errors:
         path, error = next(
@@ -136,7 +144,7 @@ def http_error(error):
     if not request.path.startswith("/api/"):
         return error
     if error.code == 413:
-        code = "import_request_too_large" if request.endpoint == "upload_tree" else "data_too_large"
+        code = "import_request_too_large" if request.endpoint in {"upload_tree", "upload_zip"} else "data_too_large"
     else:
         code = "invalid_request"
     return jsonify(error=code), error.code
@@ -295,7 +303,23 @@ def delete_node():
 @app.post("/api/import")
 def upload_tree():
     connection = connections.require(connection_id())
-    parent, root, targets = import_manifest(connection, json_object())
+    return write_import(connection, *import_manifest(connection, json_object()))
+
+
+@app.post("/api/import/zip")
+def upload_zip():
+    connection = connections.require(connection_id())
+    preview = request.args.get("preview") == "1"
+    tree = import_zip(
+        connection, BytesIO(request.get_data(cache=False)), request.args.get("filename", ""),
+        request.args.get("parent"), preview=preview,
+    )
+    if preview:
+        return jsonify(tree)
+    return write_import(connection, *tree)
+
+
+def write_import(connection, parent, root, targets):
     changes = plan_import(connection.client, parent, targets)
     batches = import_batches(connection.client, changes)
     created = updated = 0

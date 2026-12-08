@@ -5,16 +5,20 @@ import re
 import threading
 import time
 import uuid
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from stat import S_ISLNK
+from struct import error as StructError
 from tempfile import NamedTemporaryFile
 from typing import Optional
 from unicodedata import normalize
 from urllib.parse import urlsplit
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zlib import error as ZlibError
 
 if os.name == "nt":
     import msvcrt
@@ -33,6 +37,7 @@ SEARCH_SCAN_LIMIT = 1000
 SEARCH_RESULT_LIMIT = 100
 MAX_DATA_BYTES = 1024 * 1024
 IMPORT_NODE_LIMIT = 4096
+IMPORT_ZIP_EXPANDED_LIMIT = 32 * 1024 * 1024
 TRANSACTION_PACKET_LIMIT = MAX_DATA_BYTES - 64
 TREE_READ_WINDOW = 64
 TREE_DATA_READ_WINDOW = 8
@@ -40,8 +45,15 @@ INVALID_PATH_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\uf8ff\ufff0-\U0010ff
 INVALID_EXPORT_NAME_CHAR = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_EXPORT_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3]|CON(?:IN|OUT)\$)")
 NON_TEXT_CHAR = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]")
-NODE_TEXT_ENCODINGS = {"utf8": "utf-8", "gbk": "gbk"}
+NODE_TEXT_ENCODINGS = {
+    "utf8": "utf-8", "gbk": "gbk", "utf16le": "utf-16-le", "utf16be": "utf-16-be",
+}
 NODE_DATA_ENCODINGS = ("base64", *NODE_TEXT_ENCODINGS)
+TEXT_FILE_SUFFIXES = (
+    ".cfg", ".conf", ".csv", ".ini", ".json", ".log", ".lua", ".properties", ".toml", ".txt",
+    ".xml", ".yaml", ".yml",
+)
+ZIP_READ_ERRORS = (BadZipFile, EOFError, OSError, RuntimeError, StructError, ValueError, ZlibError)
 
 
 class ApiError(Exception):
@@ -441,51 +453,24 @@ def write_operation_size(path, data, prefix_size):
     return prefix_size + len(path.encode("utf-8")) + len(data or b"") + 64
 
 
-def import_manifest(connection, payload):
-    parent = znode_path(payload.get("parent"))
-    name = payload.get("name")
+def import_target_tree(parent, name, entries):
+    parent = znode_path(parent)
     if not isinstance(name, str) or not name or "/" in name:
         raise ApiError("invalid_name")
     root = znode_path(child_path(parent, name))
-    connection.check_write_path(root)
-    prefix_size = len(connection.client.chroot.encode("utf-8"))
-    if write_operation_size(root, None, prefix_size) > TRANSACTION_PACKET_LIMIT:
-        raise ApiError("invalid_path", path=root)
-    directories, files = payload.get("directories"), payload.get("files")
-    if not isinstance(directories, list) or not isinstance(files, list):
-        raise ApiError("invalid_import")
-    if len(directories) + len(files) >= IMPORT_NODE_LIMIT:
-        raise ApiError("import_too_many_nodes", 413)
-
-    def destination(relative):
-        if not isinstance(relative, str):
-            raise ApiError("invalid_import")
-        path = child_path(root, relative)
+    targets = {}
+    for relative, entry in entries:
+        path = root if relative is None else child_path(root, relative)
         try:
             znode_path(path)
         except ApiError as exc:
             raise ApiError(exc.code, exc.status, path=path) from exc
-        if write_operation_size(path, None, prefix_size) > TRANSACTION_PACKET_LIMIT:
-            raise ApiError("invalid_path", path=path)
-        return path
-
-    targets = {root: None}
-    for directory in directories:
-        targets[destination(directory)] = None
-    for entry in files:
-        if not isinstance(entry, dict) or "value" not in entry:
-            raise ApiError("invalid_import")
-        path = destination(entry.get("path"))
-        if path in targets:
+        if path in targets and (entry is not None or targets[path] is not None):
             raise ApiError("import_path_conflict", 409, path=path)
-        try:
-            data = node_data({"value": entry["value"], "encoding": "base64"})
-        except ApiError as exc:
-            code = "import_file_too_large" if exc.status == 413 else exc.code
-            raise ApiError(code, exc.status, path=path) from exc
-        if write_operation_size(path, data, prefix_size) > TRANSACTION_PACKET_LIMIT:
-            raise ApiError("import_file_too_large", 413, path=path)
-        targets[path] = data
+        targets[path] = entry
+    targets.setdefault(root, None)
+    if len(targets) > IMPORT_NODE_LIMIT:
+        raise ApiError("import_too_many_nodes", 413)
 
     for path in list(targets):
         ancestor = path.rsplit("/", 1)[0] or "/"
@@ -499,6 +484,127 @@ def import_manifest(connection, payload):
             targets[ancestor] = None
             ancestor = ancestor.rsplit("/", 1)[0] or "/"
     return parent, root, targets
+
+
+def read_import_targets(connection, tree, read_file):
+    _, root, targets = tree
+    connection.check_write_path(root)
+    prefix_size = len(connection.client.chroot.encode("utf-8"))
+    for path, entry in targets.items():
+        path_size = write_operation_size(path, None, prefix_size)
+        if path_size > TRANSACTION_PACKET_LIMIT:
+            raise ApiError("invalid_path", path=path)
+        if entry is not None:
+            data = read_file(entry, path)
+            if path_size + len(data) > TRANSACTION_PACKET_LIMIT:
+                raise ApiError("import_file_too_large", 413, path=path)
+            targets[path] = data
+    return tree
+
+
+def read_import_file(entry, path):
+    try:
+        data = node_data({"value": entry["value"], "encoding": "base64"})
+    except ApiError as exc:
+        code = "import_file_too_large" if exc.status == 413 else exc.code
+        raise ApiError(code, exc.status, path=path) from exc
+    if "size" in entry and (type(entry["size"]) is not int or entry["size"] != len(data)):
+        raise ApiError("import_file_incomplete", path=path)
+    return data
+
+
+def import_manifest(connection, payload):
+    directories, files = payload.get("directories"), payload.get("files")
+    if not isinstance(directories, list) or not isinstance(files, list):
+        raise ApiError("invalid_import")
+    if len(directories) + len(files) >= IMPORT_NODE_LIMIT:
+        raise ApiError("import_too_many_nodes", 413)
+
+    entries = []
+    for directory in directories:
+        if not isinstance(directory, str):
+            raise ApiError("invalid_import")
+        entries.append((directory, None))
+    for entry in files:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or "value" not in entry:
+            raise ApiError("invalid_import")
+        entries.append((entry["path"], entry))
+
+    tree = import_target_tree(payload.get("parent"), payload.get("name"), entries)
+    return read_import_targets(connection, tree, read_import_file)
+
+
+def zip_import_entries(archive, filename):
+    members = archive.infolist()
+    if len(members) > IMPORT_NODE_LIMIT:
+        raise ApiError("import_too_many_nodes", 413)
+
+    entries = {}
+    top_levels = set()
+    expanded_size = 0
+    for member in members:
+        path = member.orig_filename
+        relative = path.removesuffix("/")
+        if not relative or "\\" in path or re.match(r"^[A-Za-z]:", path):
+            raise ApiError("invalid_path", path=path)
+        try:
+            znode_path(f"/{relative}")
+        except ApiError as exc:
+            raise ApiError(exc.code, exc.status, path=path) from exc
+        if relative in entries:
+            raise ApiError("import_path_conflict", 409, path=path)
+        if (
+            member.flag_bits & 1
+            or member.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+            or (member.create_system == 3 and S_ISLNK(member.external_attr >> 16))
+        ):
+            raise ApiError("import_zip_unsupported", path=path)
+        if member.is_dir() and member.file_size:
+            raise ApiError("import_invalid_zip", path=path)
+        if member.file_size > MAX_DATA_BYTES:
+            raise ApiError("import_file_too_large", 413, path=path)
+        expanded_size += member.file_size
+        if expanded_size > IMPORT_ZIP_EXPANDED_LIMIT:
+            raise ApiError("import_zip_expanded_too_large", 413)
+        entries[relative] = None if member.is_dir() else member
+        top_levels.add(relative.partition("/")[0])
+
+    if len(top_levels) == 1:
+        name = top_levels.pop()
+        entries = [(path[len(name) + 1:] or None, entry) for path, entry in entries.items()]
+    else:
+        name = filename[:-4] if filename.lower().endswith(".zip") else filename
+        entries = entries.items()
+    return name, entries
+
+
+def read_zip_import_file(archive, member, path):
+    try:
+        with archive.open(member) as file:
+            data = file.read(member.file_size + 1)
+    except ZIP_READ_ERRORS as exc:
+        raise ApiError("import_invalid_zip", path=path) from exc
+    if len(data) != member.file_size:
+        raise ApiError("import_file_incomplete", path=path)
+    return data
+
+
+def import_zip(connection, stream, filename, parent, *, preview=False):
+    try:
+        with ZipFile(stream) as archive:
+            name, entries = zip_import_entries(archive, filename)
+            tree = import_target_tree("/" if preview else parent, name, entries)
+            if preview:
+                _, root, targets = tree
+                files = sum(entry is not None for entry in targets.values())
+                return {
+                    "name": name,
+                    "file_count": files,
+                    "directory_count": len(targets) - files - (targets[root] is None),
+                }
+            return read_import_targets(connection, tree, lambda member, path: read_zip_import_file(archive, member, path))
+    except ZIP_READ_ERRORS as exc:
+        raise ApiError("import_invalid_zip") from exc
 
 
 def import_stat(client, path):
@@ -670,9 +776,14 @@ def export_tree_events(client, root, check_connection, *, as_zip=False):
 
 def describe_node(connection, path, data, stat):
     data = data if data is not None else b""
-    encoding = "utf8"
+    if data.startswith(BOM_UTF16_LE):
+        encoding = "utf16le"
+    elif data.startswith(BOM_UTF16_BE):
+        encoding = "utf16be"
+    else:
+        encoding = "utf8"
     value = node_data_value(data, encoding)
-    if value is None and path.lower().endswith(".ini"):
+    if value is None and encoding == "utf8" and path.lower().endswith(TEXT_FILE_SUFFIXES):
         encoding = "gbk"
         value = node_data_value(data, encoding)
     if value is None:
