@@ -9,6 +9,7 @@ const importDialog = $("import-dialog");
 const exportDialog = $("export-dialog");
 const deleteDialog = $("delete-dialog");
 const editor = $("editor");
+const encodingInput = $("node-encoding");
 const valueInput = $("node-value");
 const navigation = $("navigation");
 const entries = new Map();
@@ -45,7 +46,13 @@ const messages = {
   import_file_has_children: "这个文件对应的节点已有子节点，不能作为文件叶节点导入。",
   import_request_too_large: "本次上传超过 8 MiB 请求上限，请缩小所选目录。",
   import_file_too_large: "该文件与对应路径超过 ZooKeeper 单个请求的大小上限。",
+  import_file_incomplete: "本地文件未能完整读取，请重新选择目录。",
   import_too_many_nodes: "一个目录最多导入 4096 个节点。",
+  import_no_files: "所选目录没有可读取的文件。",
+  import_directory_unreadable: "无法读取所选目录，请检查访问权限。",
+  import_invalid_zip: "ZIP 无效或已损坏，请重新选择文件。",
+  import_zip_unsupported: "ZIP 包含加密条目、符号链接或不支持的压缩格式。",
+  import_zip_expanded_too_large: "ZIP 解压后的文件总大小超过 32 MiB。",
   export_invalid_name: "节点名无法用作本地文件或目录名。",
   export_name_conflict: "同一目录下的节点名称在本地文件系统中可能冲突。",
   export_tree_changed: "下载期间节点结构发生变化，请重新下载。",
@@ -93,23 +100,26 @@ function apiError(data) {
 
 async function apiResponse(route, {
   method = "GET", parameters, body, accept = "application/json", connectionId = connection.id, signal,
+  contentType = "application/json",
 } = {}) {
   const query = parameters ? `?${new URLSearchParams(parameters)}` : "";
   const headers = { Accept: accept };
   if (connectionId) headers["X-ZK-Connection"] = connectionId;
-  if (method !== "GET") headers["Content-Type"] = "application/json";
+  if (method !== "GET") headers["Content-Type"] = contentType;
+  const requestBody = contentType === "application/json" ? JSON.stringify(body ?? {}) : body;
   let response;
   try {
     response = await fetch(`/api/${route}${query}`, {
       method,
       headers,
-      body: method === "GET" ? undefined : JSON.stringify(body ?? {}),
+      body: method === "GET" ? undefined : requestBody,
       signal,
       cache: "no-store",
     });
   } catch (error) {
     if (signal?.aborted) throw error;
-    const localRequest = method === "GET" || route === "connection" || route === "node/encoding";
+    const localRequest = method === "GET" || route === "connection" || route === "node/encoding"
+      || (route === "import/zip" && parameters?.preview === "1");
     throw new Error(localRequest ? "network_error" : "write_unconfirmed");
   }
   if (!response.ok) throw apiError(await response.json());
@@ -167,7 +177,7 @@ function updateControls() {
   deleteButton.title = node?.num_children ? "删除子树" : "删除节点";
   deleteButton.setAttribute("aria-label", deleteButton.title);
   valueInput.readOnly = !canEdit || converting;
-  for (const input of editor.elements["node-encoding"]) input.disabled = !canRead || converting;
+  encodingInput.disabled = !canRead || converting;
   $("save-node").disabled = !canEdit || converting || !dirty();
   $("reset-node").disabled = !canEdit || converting || !dirty();
   if (importDialog) {
@@ -490,7 +500,7 @@ async function locatePath(path, { refreshParent = false, expandTarget = false } 
 
 function setEncoding(encoding) {
   editingEncoding = encoding;
-  editor.elements["node-encoding"].value = encoding;
+  encodingInput.value = encoding;
 }
 
 function setEditorValue(value) {
@@ -584,15 +594,11 @@ function encodeBytes(bytes) {
 
 async function convertEncoding(value, from, to) {
   if (from === to) return value;
-  if (from === "gbk" || to === "gbk") {
-    const result = await api("node/encoding", {
-      method: "POST",
-      body: { value, encoding: from, target_encoding: to },
-    });
-    return result.value;
-  }
-  if (to === "base64") return encodeBytes(new TextEncoder().encode(value));
-  return decodeUtf8Base64(value);
+  const result = await api("node/encoding", {
+    method: "POST",
+    body: { value, encoding: from, target_encoding: to },
+  });
+  return result.value;
 }
 
 function decodeUtf8Base64(value) {
@@ -759,7 +765,7 @@ valueInput.addEventListener("input", () => {
   updateEditor();
 });
 editor.addEventListener("change", async (event) => {
-  if (event.target.name !== "node-encoding" || node === null || encodingNode === node) return;
+  if (event.target !== encodingInput || node === null || encodingNode === node) return;
   const next = event.target.value;
   const current = node;
   const wasDirty = dirty();
@@ -846,7 +852,11 @@ async function readDirectory(root) {
         source.directories.push(relative);
         pending.push({ handle: entry, path: relative });
       } else {
-        source.files.push({ path: relative, file: await entry.getFile() });
+        try {
+          source.files.push({ path: relative, file: await entry.getFile() });
+        } catch {
+          throw apiError({ error: "import_file_incomplete", path: relative });
+        }
       }
     }
   }
@@ -854,7 +864,7 @@ async function readDirectory(root) {
 }
 
 function readFolderFiles(files) {
-  if (!files.length) return null;
+  if (!files.length) throw new Error("import_no_files");
   const source = { name: files[0].webkitRelativePath.split("/")[0], directories: [], files: [] };
   const prefix = `${source.name}/`;
   const directories = new Set();
@@ -876,10 +886,12 @@ function readFolderFiles(files) {
 function renderImport() {
   const source = directoryImport?.source;
   const parent = $("import-parent").value;
+  const directoryCount = source?.directories?.length ?? source?.directory_count;
+  const fileCount = source?.files?.length ?? source?.file_count;
   const summary = source
-    ? `${source.name} · ${source.directories.length} 个子目录 · ${source.files.length} 个文件`
+    ? `${source.zip?.name ?? source.name} · ${directoryCount} 个子目录 · ${fileCount} 个文件`
     : "";
-  $("import-source").textContent = summary;
+  setMessage($("import-source"), summary);
   $("import-target").hidden = !source;
   $("import-path").textContent = source ? `${parent.replace(/\/$/, "")}/${source.name}` : "";
   updateControls();
@@ -908,34 +920,55 @@ function importError(error) {
   return `${path}${messageFor(error)}${partial}`;
 }
 
+function requestZipImport(zip, connectionId, parameters) {
+  return api("import/zip", {
+    method: "POST",
+    parameters: { filename: zip.name, ...parameters },
+    contentType: "application/zip",
+    body: zip.data,
+    connectionId,
+  });
+}
+
+async function directoryImportPayload({ name, directories, files }, parent) {
+  let size = 0;
+  for (const { path, file } of files) {
+    if (file.size >= 1024 * 1024) {
+      throw apiError({ error: "import_file_too_large", path });
+    }
+    size += 4 * Math.ceil(file.size / 3);
+    if (size >= importRequestLimit) throw new Error("import_request_too_large");
+  }
+  const payload = { parent, name, directories, files: [] };
+  for (const { path, file } of files) {
+    let bytes;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch {
+      throw apiError({ error: "import_file_incomplete", path });
+    }
+    if (bytes.length !== file.size) throw apiError({ error: "import_file_incomplete", path });
+    payload.files.push({ path, size: file.size, value: encodeBytes(bytes) });
+  }
+  return payload;
+}
+
 async function submitImport() {
   const state = directoryImport;
   if ($("import-submit").disabled || !allowDiscard()) return;
   const parent = $("import-parent").value;
-  const { name, directories, files } = state.source;
+  const source = state.source;
   mutationBusy = true;
   setDialogBusy(importDialog, true);
   setMessage($("import-error"), "");
   $("import-caption").textContent = "正在导入…";
   updateControls();
   try {
-    let size = 0;
-    for (const { path, file } of files) {
-      if (file.size >= 1024 * 1024) {
-        const error = new Error("import_file_too_large");
-        error.details = { path };
-        throw error;
-      }
-      size += 4 * Math.ceil(file.size / 3);
-      if (size >= importRequestLimit) throw new Error("import_request_too_large");
-    }
-    const payload = { parent, name, directories, files: [] };
-    for (const { path, file } of files) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      payload.files.push({ path, value: encodeBytes(bytes) });
-    }
+    const payload = source.zip ? null : await directoryImportPayload(source, parent);
     if (!importDialog.open || state !== directoryImport || state.connectionId !== connection.id) return;
-    const result = await api("import", { method: "POST", body: payload });
+    const result = source.zip
+      ? await requestZipImport(source.zip, state.connectionId, { parent })
+      : await api("import", { method: "POST", body: payload, connectionId: state.connectionId });
     if (state.connectionId !== connection.id) return;
     importDialog.close();
     entries.clear();
@@ -957,6 +990,7 @@ async function submitImport() {
 $("open-import")?.addEventListener("click", () => {
   directoryImport = { connectionId: connection.id, source: null, anchor: node.path, suggestedParent: node.path };
   $("import-form").reset();
+  setDialogBusy(importDialog, false);
   $("import-parent").value = node.path;
   setMessage($("import-error"), "");
   importDialog.showModal();
@@ -967,17 +1001,18 @@ importDialog?.addEventListener("close", () => {
   if (!importDialog.open) directoryImport = null;
 });
 $("import-parent")?.addEventListener("input", renderImport);
-$("choose-folder")?.addEventListener("click", async () => {
+$("choose-folder")?.addEventListener("click", () => $("import-files").click());
+const chooseFolderWithEmpty = $("choose-folder-with-empty");
+if (chooseFolderWithEmpty && window.showDirectoryPicker) chooseFolderWithEmpty.hidden = false;
+chooseFolderWithEmpty?.addEventListener("click", async () => {
   const state = directoryImport;
   try {
-    if (!window.showDirectoryPicker) {
-      $("import-files").click();
-      return;
-    }
     const handle = await window.showDirectoryPicker({ mode: "read" });
     if (state !== directoryImport || !importDialog.open) return;
+    state.source = null;
+    setMessage($("import-error"), "");
     setDialogBusy(importDialog, true);
-    updateControls();
+    renderImport();
     try {
       const source = await readDirectory(handle);
       if (state === directoryImport && importDialog.open) chooseImportSource(state, source);
@@ -987,22 +1022,55 @@ $("choose-folder")?.addEventListener("click", async () => {
     }
   } catch (error) {
     if (state !== directoryImport || !importDialog.open || error.name === "AbortError") return;
-    if (error.name === "SecurityError" || error.name === "NotAllowedError") {
-      $("import-files").click();
-    } else {
-      setMessage($("import-error"), importError(error));
-    }
+    const failure = error instanceof DOMException ? new Error("import_directory_unreadable") : error;
+    setMessage($("import-error"), importError(failure));
   }
 });
 $("import-files")?.addEventListener("change", (event) => {
   if (!directoryImport) return;
+  directoryImport.source = null;
   try {
-    const source = readFolderFiles(event.target.files);
-    if (source) chooseImportSource(directoryImport, source);
+    chooseImportSource(directoryImport, readFolderFiles(event.target.files));
   } catch (error) {
     setMessage($("import-error"), importError(error));
+    renderImport();
   } finally {
     event.target.value = "";
+  }
+});
+$("choose-import-zip")?.addEventListener("click", () => $("import-zip-file").click());
+$("import-zip-file")?.addEventListener("change", async (event) => {
+  const input = event.target;
+  const file = input.files[0];
+  input.value = "";
+  const state = directoryImport;
+  if (!file || !state || !importDialog.open) return;
+
+  state.source = null;
+  setDialogBusy(importDialog, true);
+  setMessage($("import-error"), "");
+  renderImport();
+  setMessage($("import-source"), "正在读取 ZIP…");
+  try {
+    if (file.size > importRequestLimit) throw new Error("import_request_too_large");
+    let data;
+    try {
+      data = await file.arrayBuffer();
+    } catch {
+      throw apiError({ error: "import_file_incomplete", path: file.name });
+    }
+    if (data.byteLength !== file.size) throw apiError({ error: "import_file_incomplete", path: file.name });
+    if (state !== directoryImport || !importDialog.open) return;
+    const zip = { name: file.name, data };
+    const source = await requestZipImport(zip, state.connectionId, { preview: "1" });
+    if (state === directoryImport && importDialog.open) chooseImportSource(state, { ...source, zip });
+  } catch (error) {
+    if (state === directoryImport && importDialog.open) setMessage($("import-error"), importError(error));
+  } finally {
+    if (state === directoryImport) {
+      setDialogBusy(importDialog, false);
+      renderImport();
+    }
   }
 });
 $("import-form")?.addEventListener("submit", (event) => {

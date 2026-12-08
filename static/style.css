@@ -295,19 +295,6 @@ button:disabled, input:disabled { opacity: .52; }
 .node-meta dd { margin-top: 2px; font-weight: 550; overflow-wrap: anywhere; }
 .editor { display: grid; gap: 8px; }
 .editor-toolbar { min-height: 32px; }
-.segmented {
-  display: flex;
-  margin: 0;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--sidebar);
-}
-.segmented label { display: grid; position: relative; place-items: center; }
-.segmented input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; margin: 0; }
-.segmented span { min-width: 58px; padding: 3px 7px; border-radius: 4px; text-align: center; font-size: 12px; color: var(--muted); }
-.segmented input:checked + span { background: var(--surface); color: var(--primary); box-shadow: 0 0 0 1px var(--border); }
-.segmented input:focus-visible + span { outline: 2px solid var(--focus); }
 textarea, .field input, select {
   min-width: 0;
   padding: 7px 9px;
@@ -354,8 +341,8 @@ dialog::backdrop { background: #15282466; }
 .form-error { color: var(--danger); overflow-wrap: anywhere; }
 .path-preview { padding: 7px 9px; border-radius: var(--radius); background: var(--sidebar); color: var(--ink); overflow-wrap: anywhere; font-weight: 400; }
 .create-value { min-height: 95px; }
-.import-source { display: flex; align-items: center; gap: 10px; }
-.import-source span { min-width: 0; overflow-wrap: anywhere; }
+.import-source { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+#import-source { overflow-wrap: anywhere; }
 .import-policy { font-size: 13px; font-weight: 400; }
 .export-progress { display: grid; gap: 5px; }
 .export-progress progress { width: 100%; height: 12px; accent-color: var(--primary); }

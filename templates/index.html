@@ -116,11 +116,13 @@
         <form id="editor" class="editor">
           <div class="editor-toolbar">
             <h3><label for="node-value">节点数据</label></h3>
-            <fieldset class="segmented" aria-label="节点数据编码">
-              <label><input type="radio" name="node-encoding" value="utf8" checked><span>UTF-8</span></label>
-              <label><input type="radio" name="node-encoding" value="gbk"><span>GBK</span></label>
-              <label><input type="radio" name="node-encoding" value="base64"><span>Base64</span></label>
-            </fieldset>
+            <select id="node-encoding" aria-label="节点数据编码">
+              <option value="utf8">UTF-8</option>
+              <option value="gbk">GBK</option>
+              <option value="utf16le">UTF-16 LE</option>
+              <option value="utf16be">UTF-16 BE</option>
+              <option value="base64">Base64</option>
+            </select>
           </div>
           <textarea id="node-value" class="mono" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="空数据"></textarea>
           <div class="editor-footer">
@@ -185,6 +187,8 @@
           <select id="create-encoding" aria-label="初始数据编码">
             <option value="utf8">UTF-8</option>
             <option value="gbk">GBK</option>
+            <option value="utf16le">UTF-16 LE</option>
+            <option value="utf16be">UTF-16 BE</option>
             <option value="base64">Base64</option>
           </select>
         </div>
@@ -211,9 +215,12 @@
         </label>
         <div class="import-source">
           <button id="choose-folder" class="button" type="button" autofocus>{{ icon("folder-open") }}选择目录</button>
+          <button id="choose-folder-with-empty" class="button" type="button" hidden>{{ icon("folder-up") }}选择目录（含空目录）</button>
+          <button id="choose-import-zip" class="button" type="button">{{ icon("file") }}选择 ZIP</button>
           <input id="import-files" type="file" webkitdirectory multiple hidden>
-          <span id="import-source" class="muted" role="status"></span>
+          <input id="import-zip-file" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
         </div>
+        <div id="import-source" class="muted" role="status" hidden></div>
         <div id="import-target" class="field" hidden>
           导入路径 <span id="import-path" class="path-preview mono"></span>
           <span class="muted import-policy">同名文件节点将更新为所选文件的内容。</span>
