@@ -805,9 +805,17 @@ def describe_node(connection, path, data, stat):
     }
 
 
-def search_nodes(client, query, leaves_only, after, *, root="/"):
-    query = query.casefold()
+def search_nodes(client, query, leaves_only, after, *, root="/", regex=False):
+    query = query.strip()
     match_path = "/" in query
+    if regex and query:
+        try:
+            matcher = re.compile(query, re.IGNORECASE)
+        except re.error as exc:
+            raise ApiError("invalid_search_regex", regex_error=str(exc)) from exc
+    else:
+        folded_query = query.casefold()
+        matcher = None
     root_components = tuple(root[1:].split("/")) if root != "/" else ()
     cursor = tuple(after[1:].split("/")) if after and after != "/" else ()
     if after is not None and cursor[:len(root_components)] != root_components:
@@ -841,7 +849,11 @@ def search_nodes(client, query, leaves_only, after, *, root="/"):
         stack.pop()
         name = components[-1] if components else "/"
         target = path if match_path else name
-        matched = leaf == leaves_only and (not query or query == target.casefold())
+        if matcher is not None:
+            query_matched = bool(matcher.search(target))
+        else:
+            query_matched = not folded_query or folded_query in target.casefold()
+        matched = leaf == leaves_only and query_matched
         if after is None or components > cursor:
             scanned += 1
             last_visited = path
@@ -851,8 +863,6 @@ def search_nodes(client, query, leaves_only, after, *, root="/"):
                     result["sort_name"] = name.casefold()
                 results.append(result)
 
-        if matched:
-            continue
         for name in sorted(names, reverse=True):
             child_components = (*components, name)
             if child_components > cursor or child_components == cursor[: len(child_components)]:

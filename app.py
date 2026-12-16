@@ -365,6 +365,7 @@ def download_tree():
 def search():
     connection = connections.require(connection_id())
     leaves_only = request.args.get("leaves") == "1"
+    regex = request.args.get("regex") == "1"
     query = request.args.get("q", "").strip()
     after = request.args.get("after")
     if not query and not leaves_only:
@@ -372,7 +373,7 @@ def search():
     root = znode_path(request.args.get("root", "/"))
     if after is not None:
         after = znode_path(after)
-    return jsonify(search_nodes(connection.client, query, leaves_only, after, root=root))
+    return jsonify(search_nodes(connection.client, query, leaves_only, after, root=root, regex=regex))
 
 
 class LocalHTTPServer(ThreadedWSGIServer):
