@@ -35,6 +35,7 @@ const messages = {
   protected_path: "此节点受到保护，无法执行该操作。",
   invalid_name: "请输入单层节点名，名称不能包含 /。",
   invalid_path: "节点路径不符合 ZooKeeper 格式。",
+  invalid_search_regex: "正则表达式无效，请检查输入。",
   invalid_data: "数据格式无效，请检查所选编码和内容。",
   invalid_text: "当前数据无法按所选编码显示为文本。",
   invalid_version: "节点版本无效，请重新读取节点。",
@@ -167,6 +168,7 @@ function updateControls() {
   $("locate-node").disabled = !canRead;
   $("query").disabled = !canRead;
   $("leaves").disabled = !canRead;
+  $("regex").disabled = !canRead;
   $("search-leaf-hint").hidden = $("leaves").checked;
   $("submit-search").disabled = !canRead || !($("query").value.trim() || $("leaves").checked);
   $("open-create").disabled = !canEdit || node.ephemeral;
@@ -412,6 +414,7 @@ function clearSearch() {
   searchState = null;
   $("query").value = "";
   $("leaves").checked = false;
+  $("regex").checked = false;
   $("clear-search").hidden = true;
   renderNavigation();
   updateControls();
@@ -431,12 +434,13 @@ async function runSearch(append = false) {
   if (!append) {
     const q = $("query").value.trim();
     const leaves = $("leaves").checked ? "1" : "0";
+    const regex = $("regex").checked ? "1" : "0";
     if (!q && leaves === "0") {
       clearSearch();
       return;
     }
     searchState = {
-      q, leaves, root: selectedPath ?? "/", results: [], after: null, scanned: 0, inaccessible: 0,
+      q, leaves, regex, root: selectedPath ?? "/", results: [], after: null, scanned: 0, inaccessible: 0,
     };
   }
   const search = searchState;
@@ -447,7 +451,7 @@ async function runSearch(append = false) {
   renderNavigation();
   try {
     while (searchState === search && connected()) {
-      const parameters = { q: search.q, leaves: search.leaves, root: search.root };
+      const parameters = { q: search.q, leaves: search.leaves, regex: search.regex, root: search.root };
       if (search.after !== null) parameters.after = search.after;
       const page = await api("search", { parameters });
       if (searchState !== search) return;
@@ -717,6 +721,10 @@ $("search-form").addEventListener("submit", (event) => {
 $("leaves").addEventListener("change", () => {
   updateControls();
   void runSearch();
+});
+$("regex").addEventListener("change", () => {
+  updateControls();
+  if ($("query").value.trim()) void runSearch();
 });
 $("clear-search").addEventListener("click", () => {
   clearSearch();
