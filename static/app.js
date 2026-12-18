@@ -345,10 +345,29 @@ function treeItem(entry) {
 
 function searchItem(result) {
   const item = document.createElement("li");
+  const entry = treeEntry(result);
+  const row = document.createElement("div");
   const button = document.createElement("button");
   const content = document.createElement("span");
   const name = document.createElement("span");
   const path = document.createElement("span");
+  row.className = "tree-row";
+  if (result.leaf === false) {
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "icon-button";
+    toggle.title = entry.open ? "折叠子节点" : "展开子节点";
+    toggle.setAttribute("aria-label", `${toggle.title} ${result.path}`);
+    toggle.setAttribute("aria-expanded", entry.open);
+    toggle.dataset.action = "toggle";
+    toggle.dataset.path = result.path;
+    toggle.append(icon(entry.open ? "chevron-down" : "chevron-right"));
+    row.append(toggle);
+  } else {
+    const spacer = document.createElement("span");
+    spacer.className = "tree-spacer";
+    row.append(spacer);
+  }
   button.type = "button";
   button.className = "result";
   button.classList.toggle("selected", result.path === selectedPath);
@@ -361,8 +380,19 @@ function searchItem(result) {
   path.className = "result-path mono";
   path.textContent = result.path;
   content.append(name, path);
-  button.append(icon(result.leaf === null ? "lock-keyhole" : result.leaf ? "file" : "folder"), content);
-  item.append(button);
+  button.append(
+    icon(result.leaf === null ? "lock-keyhole" : result.leaf ? "file" : entry.open ? "folder-open" : "folder"),
+    content,
+  );
+  row.append(button);
+  item.append(row);
+  if (entry.open && (entry.loading || entry.error || entry.children?.length)) {
+    const children = list();
+    if (entry.loading) children.append(treeMessage("正在加载…"));
+    if (entry.error) children.append(treeMessage(entry.error));
+    for (const child of entry.children ?? []) children.append(treeItem(child));
+    item.append(children);
+  }
   return item;
 }
 
